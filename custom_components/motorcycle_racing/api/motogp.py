@@ -68,6 +68,7 @@ class MotoGPProvider(RacingProvider):
         self._season_uuid: str | None = None
         self._season_year: str | None = None
         self._category_uuid: str | None = None
+        self._fallback = False
         self._circuit_image_cache: dict[str, str | None] = {}
 
     # -- discovery ---------------------------------------------------------
@@ -83,17 +84,58 @@ class MotoGPProvider(RacingProvider):
         self._season_uuid = current.get("id")
         self._season_year = str(current.get("year"))
 
+    def _match_category(self, cats: list[Any]) -> str | None:
+        wanted = self._category_match.lower()
+        for cat in cats:
+            name = (cat.get("name") or "").lower().replace("™", "").strip()
+            if name.replace(" ", "") == wanted or wanted in name:
+                return cat.get("id")
+        return None
+
     async def _async_resolve_category(self) -> None:
         cats = await self._get_json(
             f"{BASE}/results/categories", {"seasonUuid": self._season_uuid}
         )
         if not isinstance(cats, list):
             raise ProviderError("No categories returned by the MotoGP API")
-        wanted = self._category_match.lower()
-        for cat in cats:
-            name = (cat.get("name") or "").lower().replace("™", "").strip()
-            if name.replace(" ", "") == wanted or wanted in name:
-                self._category_uuid = cat.get("id")
+        found = self._match_category(cats)
+        if found:
+            self._category_uuid = found
+            self._fallback = False
+            return
+        # The feed rolls to the new season before every class is published
+        # (off-season Moto2/Moto3). Fall back to the newest earlier season that
+        # has this class so the series shows "season complete" instead of
+        # failing setup; it is re-checked every poll until the new class appears.
+        seasons = await self._get_json(f"{BASE}/results/seasons")
+        current_uuid = self._season_uuid
+        older = sorted(
+            (
+                s
+                for s in (seasons if isinstance(seasons, list) else [])
+                if s.get("id") and s.get("id") != current_uuid
+            ),
+            key=lambda s: to_int(s.get("year")) or 0,
+            reverse=True,
+        )
+        for season in older[:3]:
+            older_cats = await self._get_json(
+                f"{BASE}/results/categories", {"seasonUuid": season.get("id")}
+            )
+            if not isinstance(older_cats, list):
+                continue
+            found = self._match_category(older_cats)
+            if found:
+                _LOGGER.info(
+                    "%s not published for season %s yet, showing season %s",
+                    self._series_name,
+                    self._season_year,
+                    season.get("year"),
+                )
+                self._season_uuid = season.get("id")
+                self._season_year = str(season.get("year"))
+                self._category_uuid = found
+                self._fallback = True
                 return
         raise ProviderError(
             f"Category {self._category_match!r} not found in season {self._season_year}"
@@ -384,6 +426,10 @@ class MotoGPProvider(RacingProvider):
     # -- entry point -------------------------------------------------------
 
     async def async_get_data(self) -> SeriesData:
+        if self._fallback:
+            # Showing an earlier season: look again in case the new one is out.
+            self._season_uuid = None
+            self._category_uuid = None
         if not self._season_uuid:
             await self._async_resolve_season()
         if not self._category_uuid:
