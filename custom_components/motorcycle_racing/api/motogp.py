@@ -92,6 +92,23 @@ class MotoGPProvider(RacingProvider):
                 return cat.get("id")
         return None
 
+    async def _async_season_has_events(self, season_uuid: str | None) -> bool:
+        """True when the season already lists at least one non-test round.
+
+        The feed creates the new season (and the premier class) well before the
+        calendar is published, which leaves every sensor empty in the off-season.
+        """
+        for finished in ("true", "false"):
+            raw = await self._get_json(
+                f"{BASE}/results/events",
+                {"seasonUuid": season_uuid, "isFinished": finished},
+            )
+            if isinstance(raw, list) and any(
+                isinstance(e, dict) and e.get("id") and not e.get("test") for e in raw
+            ):
+                return True
+        return False
+
     async def _async_resolve_category(self) -> None:
         cats = await self._get_json(
             f"{BASE}/results/categories", {"seasonUuid": self._season_uuid}
@@ -99,7 +116,7 @@ class MotoGPProvider(RacingProvider):
         if not isinstance(cats, list):
             raise ProviderError("No categories returned by the MotoGP API")
         found = self._match_category(cats)
-        if found:
+        if found and await self._async_season_has_events(self._season_uuid):
             self._category_uuid = found
             self._fallback = False
             return
@@ -125,7 +142,7 @@ class MotoGPProvider(RacingProvider):
             if not isinstance(older_cats, list):
                 continue
             found = self._match_category(older_cats)
-            if found:
+            if found and await self._async_season_has_events(season.get("id")):
                 _LOGGER.info(
                     "%s not published for season %s yet, showing season %s",
                     self._series_name,
